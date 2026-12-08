@@ -269,6 +269,9 @@ HELP = """☁️ *Telefy-style Cloud Bot* — Banglish help
 /link <chat-er naam> <folder> — oi chat theke forward kora file oi folder-e jabe
 /unlink [naam] — link uthao
 /links — sob link dekho
+*Channel = Folder:*
+/channel <@channel> [folder] — channel-ta ke folder banao, channel-er notun post auto oi folder-e save hobe
+/channel-er age bot-ke channel-e admin banate hobe
 *Auto-backup:*
 /autobackup on|off — on thakle media Auto Backup folder-eo save hobe
 /backup <Camera|WhatsApp|Screenshots|Downloads> — oi source-er backup folder banao
@@ -502,6 +505,38 @@ def handle_command(c, user_id, chat_id, text):
             src = "jekono chat" if r["source"] == "*" else r["source"]
             lines.append(f"• {src} → 📁 {r['name']}")
         return send(chat_id, "\n".join(lines))
+
+    if cmd == "/channel":
+        if not arg:
+            return send(chat_id, "/channel <@channel> [folder] — jemon /channel @amar_channel\n"
+                                 "Ba /channel @amar_channel Amar Folder\n\n"
+                                 "Age bot-ke channel-e admin banate hobe, nahole "
+                                 "channel-er post bot pabe na.")
+        bits = arg.split(None, 1)
+        ref = bits[0].strip()
+        # t.me/amar_channel link holeo shudhu naam-ta nebo.
+        if "t.me/" in ref:
+            ref = ref.rstrip("/").split("t.me/")[-1].split("/")[0].split("?")[0]
+        ref = ref.lstrip("@").strip()
+        if not ref:
+            return send(chat_id, "Channel-er naam dao: /channel @amar_channel")
+        folder_name = bits[1].strip() if len(bits) > 1 else ref
+        f = get_or_create_folder(c, user_id, folder_name)
+        if vault_locked(c, user_id, f):
+            return send(chat_id, "🔒 Vault locked. Age /unlock <PIN> dao.")
+        # Channel post asle je naam-gulo diye milbe, sobgulo link kore rakhi.
+        for source in (ref, "@" + ref):
+            c.execute("DELETE FROM links WHERE user_id=? AND lower(source)=lower(?)",
+                      (user_id, source))
+            c.execute("INSERT INTO links(user_id,folder_id,source,created) VALUES(?,?,?,?)",
+                      (user_id, f["id"], source, int(time.time())))
+        c.commit()
+        return send(chat_id, f"📺 Channel link korlam: @{ref} → 📁 {f['name']}\n\n"
+                             "1️⃣ Telegram-e channel-ta khulo\n"
+                             "2️⃣ @Mrtavishbot-ke admin banao\n"
+                             "3️⃣ Channel-e notun photo / video / file post koro — "
+                             "bot auto ei folder-e save korbe.\n"
+                             "/files diye folder-er file dekhte parbe.")
 
     if cmd == "/autobackup":
         if arg.lower() not in ("on", "off"):
@@ -769,6 +804,71 @@ def handle_file(c, user_id, chat_id, msg):
                   f"/get {file_row_id} diye pore abar pabe.")
 
 
+def handle_channel_post(c, msg):
+    """Save media from a linked channel post into its folder.
+
+    Channel posts have no 'from' user — the owner is the user who
+    linked the channel with /channel. The bot must be an admin of
+    the channel, otherwise Telegram never sends these updates.
+    Returns True if the post was saved, False otherwise.
+    """
+    chat = msg.get("chat") or {}
+    title = chat.get("title") or ""
+    username = chat.get("username") or ""
+    candidates = []
+    if username:
+        candidates += ["@" + username, username]
+    if title:
+        candidates.append(title)
+    if chat.get("id") is not None:
+        candidates.append(str(chat["id"]))
+    link = None
+    for cand in candidates:
+        link = c.execute(
+            "SELECT * FROM links WHERE lower(source)=lower(?)", (cand,)).fetchone()
+        if link:
+            break
+    if not link and title:
+        # Folder-er naam channel-er title-er soman holeo milbe.
+        link = c.execute(
+            "SELECT l.* FROM links l JOIN folders fo ON fo.id=l.folder_id "
+            "WHERE lower(fo.name)=lower(?)", (title,)).fetchone()
+    if not link:
+        return False
+    owner_id = link["user_id"]
+    folder = c.execute("SELECT * FROM folders WHERE id=?", (link["folder_id"],)).fetchone()
+    if not folder:
+        return False
+    kind, file_id, name, size = None, None, "file", 0
+    caption = msg.get("caption", "")
+    if "photo" in msg:
+        p = msg["photo"][-1]
+        kind, file_id, size = "photo", p["file_id"], p.get("file_size", 0)
+        name = caption or f"photo_{p['file_unique_id']}.jpg"
+    elif "video" in msg:
+        v = msg["video"]
+        kind, file_id, size = "video", v["file_id"], v.get("file_size", 0)
+        name = v.get("file_name") or caption or f"video_{v['file_unique_id']}.mp4"
+    elif "document" in msg:
+        d = msg["document"]
+        kind, file_id, size = "document", d["file_id"], d.get("file_size", 0)
+        name = d.get("file_name") or caption or "document"
+    elif "audio" in msg:
+        a = msg["audio"]
+        kind, file_id, size = "audio", a["file_id"], a.get("file_size", 0)
+        name = a.get("file_name") or a.get("title") or caption or "audio"
+    if not kind:
+        return False
+    cur = c.execute(
+        "INSERT INTO files(user_id,folder_id,kind,file_id,name,size,caption,created) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (owner_id, folder["id"], kind, file_id, name, size, caption, int(time.time())))
+    c.commit()
+    send(owner_id, f"✅ Channel {title or username} theke save korlam: {name} ({human(size)})\n"
+                   f"📁 {folder['name']}  •  ID #{cur.lastrowid}")
+    return True
+
+
 def main():
     if not TOKEN:
         print("TELEGRAM_BOT_TOKEN set koro, tarpor abar chalao.\n"
@@ -792,6 +892,13 @@ def main():
             continue
         for upd in res.get("result", []):
             offset = upd["update_id"] + 1
+            if upd.get("channel_post"):
+                c = db()
+                try:
+                    handle_channel_post(c, upd["channel_post"])
+                finally:
+                    c.close()
+                continue
             msg = upd.get("message")
             if not msg:
                 continue

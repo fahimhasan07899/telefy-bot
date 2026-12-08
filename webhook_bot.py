@@ -72,6 +72,13 @@ def register_webhook():
 
 def process_update(upd):
     """Handle one Telegram update the same way bot.py's polling loop does."""
+    if (upd or {}).get("channel_post"):
+        c = bot.db()
+        try:
+            bot.handle_channel_post(c, upd["channel_post"])
+        finally:
+            c.close()
+        return
     msg = (upd or {}).get("message")
     if not msg:
         return
